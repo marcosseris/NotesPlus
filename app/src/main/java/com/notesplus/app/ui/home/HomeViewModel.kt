@@ -15,6 +15,7 @@ import com.notesplus.app.NotesPlusApp
 import com.notesplus.app.cloud.CloudRepository
 import com.notesplus.app.cloud.SyncStatus
 import com.notesplus.app.cloud.auth.AuthState
+import com.notesplus.app.data.FavouriteFolder
 import com.notesplus.app.data.db.CloudItemEntity
 import com.notesplus.app.data.db.NoteEntity
 import com.notesplus.app.data.db.Provider
@@ -28,7 +29,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -50,8 +53,11 @@ data class BrowseState(
     val signedIn: Map<Provider, AuthState> = emptyMap(),
     val opening: String? = null,
     /** Message while an upload / blank PDF creation is running. */
-    val working: String? = null
+    val working: String? = null,
+    /** Folder the app opens to on launch, if one is set. */
+    val favourite: FavouriteFolder? = null
 ) {
+    val isAtFavourite: Boolean get() = favourite?.let { f -> location?.let { it.provider == f.provider && it.folderId == f.folderId } } == true
     /** Whether files can be added to the folder being viewed (not the virtual Google roots). */
     val canAddHere: Boolean get() = location?.let { it.provider == Provider.ONEDRIVE || (it.folderId != null && !it.folderId.startsWith("virtual:")) } == true
 }
@@ -93,13 +99,16 @@ class HomeViewModel(private val app: NotesPlusApp) : ViewModel() {
 
     private val items = location.flatMapLatest { loc -> if (loc == null) flowOf(emptyList()) else cloud.observeChildren(loc.provider, loc.folderId) }
 
-    val browse: StateFlow<BrowseState> = combine(location, breadcrumb, items, refreshing, error, c.repository.observeNotes(), authStates, opening, working) { arr ->
+    private val favourite = c.prefs.settings.map { it.favouriteFolder }.distinctUntilChanged()
+
+    val browse: StateFlow<BrowseState> = combine(location, breadcrumb, items, refreshing, error, c.repository.observeNotes(), authStates, opening, working, favourite) { arr ->
         @Suppress("UNCHECKED_CAST")
         BrowseState(
             location = arr[0] as Location?, breadcrumb = arr[1] as List<CloudItemEntity>, items = arr[2] as List<CloudItemEntity>,
             refreshing = arr[3] as Boolean, error = arr[4] as String?,
             notesByRemote = (arr[5] as List<NoteEntity>).associateBy { it.remoteId },
-            signedIn = arr[6] as Map<Provider, AuthState>, opening = arr[7] as String?, working = arr[8] as String?
+            signedIn = arr[6] as Map<Provider, AuthState>, opening = arr[7] as String?, working = arr[8] as String?,
+            favourite = arr[9] as FavouriteFolder?
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BrowseState())
 
@@ -111,9 +120,9 @@ class HomeViewModel(private val app: NotesPlusApp) : ViewModel() {
     init {
         viewModelScope.launch { checkForUpdates(manual = false) }
         viewModelScope.launch {
-            // Start in the first signed-in drive.
-            val first = cloud.signedInProviders().firstOrNull()
-            if (first != null && location.value == null) navigate(Location(first, null))
+            // Start in the favourite folder, or else the first signed-in drive.
+            val start = startLocation()
+            if (start != null && location.value == null) navigate(start)
         }
         viewModelScope.launch {
             authStates.collect { states ->
@@ -122,15 +131,47 @@ class HomeViewModel(private val app: NotesPlusApp) : ViewModel() {
                     val other = cloud.signedInProviders().firstOrNull()
                     if (other != null) navigate(Location(other, null)) else location.value = null
                 } else if (loc == null) {
-                    cloud.signedInProviders().firstOrNull()?.let { navigate(Location(it, null)) }
+                    val start = startLocation()
+                    if (start != null && location.value == null) navigate(start)
                 }
             }
         }
     }
 
+    /** The favourite folder when its drive is signed in, otherwise the root of the first signed-in drive. */
+    private suspend fun startLocation(): Location? {
+        val signedIn = cloud.signedInProviders()
+        val fav = c.prefs.current().favouriteFolder
+        if (fav != null && fav.provider in signedIn) return Location(fav.provider, fav.folderId)
+        return signedIn.firstOrNull()?.let { Location(it, null) }
+    }
+
+    /** Makes [folder] the folder the app opens to on launch. */
+    fun setFavourite(folder: CloudItemEntity) = viewModelScope.launch {
+        if (!folder.isFolder) return@launch
+        c.prefs.setFavouriteFolder(FavouriteFolder(folder.provider, folder.id, folder.name))
+        _events.emit(HomeEvent.Message("“${folder.name}” is now your favourite folder. NotesPlus will open here."))
+    }
+
+    fun clearFavourite() = viewModelScope.launch {
+        c.prefs.setFavouriteFolder(null)
+        _events.emit(HomeEvent.Message("Favourite folder removed. NotesPlus will open at the top of your drive."))
+    }
+
+    /** Jumps straight to the favourite folder. */
+    fun goToFavourite() = viewModelScope.launch {
+        val fav = c.prefs.current().favouriteFolder ?: return@launch
+        if (fav.provider !in cloud.signedInProviders()) { _events.emit(HomeEvent.Message("Sign in to ${fav.provider.label} to open your favourite folder")); return@launch }
+        navigate(Location(fav.provider, fav.folderId))
+    }
+
     private var refreshJob: Job? = null
 
-    fun switchProvider(p: Provider) { navigate(Location(p, lastFolder[p])) }
+    fun switchProvider(p: Provider) = viewModelScope.launch {
+        // First visit to a drive this session: start in the favourite folder if it lives there.
+        val folder = if (p in lastFolder) lastFolder[p] else c.prefs.current().favouriteFolder?.takeIf { it.provider == p }?.folderId
+        navigate(Location(p, folder))
+    }
 
     fun open(item: CloudItemEntity) {
         if (item.isFolder) navigate(Location(item.provider, item.id)) else openPdf(item)

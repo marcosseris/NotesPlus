@@ -89,13 +89,28 @@ data class Settings(
     val autoUpdate: Boolean = true,
     val lastUpdateCheck: Long = 0L,
     /** Set once every known note has had its sidecar moved into the .ink folder. */
-    val inkFolderMigrated: Boolean = false
+    val inkFolderMigrated: Boolean = false,
+    /** Folder the browser opens to on launch (long-press a folder to set it). */
+    val favouriteFolder: FavouriteFolder? = null
 ) {
     fun clientId(p: Provider): String = when (p) {
         Provider.ONEDRIVE -> oneDriveClientIdOverride.ifBlank { BuildConfig.ONEDRIVE_CLIENT_ID }
         Provider.GOOGLE_DRIVE -> googleClientIdOverride.ifBlank { BuildConfig.GOOGLE_CLIENT_ID }
     }
     fun accountName(p: Provider): String? = when (p) { Provider.ONEDRIVE -> oneDriveAccount; Provider.GOOGLE_DRIVE -> googleAccount }
+}
+
+/** A drive folder remembered as the place the app starts in. */
+data class FavouriteFolder(val provider: Provider, val folderId: String, val name: String) {
+    fun encode(): String = "${provider.name}\n$folderId\n$name"
+    companion object {
+        fun decode(s: String): FavouriteFolder? {
+            val parts = s.split('\n', limit = 3)
+            if (parts.size < 2) return null
+            val p = runCatching { Provider.valueOf(parts[0]) }.getOrNull() ?: return null
+            return FavouriteFolder(p, parts[1].ifEmpty { return null }, parts.getOrElse(2) { "" })
+        }
+    }
 }
 
 class Prefs(private val context: Context) {
@@ -134,6 +149,7 @@ class Prefs(private val context: Context) {
         val autoUpdate = booleanPreferencesKey("auto_update")
         val lastUpdateCheck = longPreferencesKey("last_update_check")
         val inkFolderMigrated = booleanPreferencesKey("ink_folder_migrated")
+        val favouriteFolder = stringPreferencesKey("favourite_folder")
     }
 
     val settings: Flow<Settings> = context.dataStore.data.map { p ->
@@ -174,7 +190,8 @@ class Prefs(private val context: Context) {
             insertPaper = p[K.insertPaper]?.let { runCatching { PaperStyle.valueOf(it) }.getOrNull() } ?: PaperStyle.RULED,
             autoUpdate = p[K.autoUpdate] ?: d.autoUpdate,
             lastUpdateCheck = p[K.lastUpdateCheck] ?: 0L,
-            inkFolderMigrated = p[K.inkFolderMigrated] ?: false
+            inkFolderMigrated = p[K.inkFolderMigrated] ?: false,
+            favouriteFolder = p[K.favouriteFolder]?.let { FavouriteFolder.decode(it) }
         )
     }
 
@@ -211,6 +228,9 @@ class Prefs(private val context: Context) {
     suspend fun setInsertPaper(v: PaperStyle) = context.dataStore.edit { it[K.insertPaper] = v.name }
     suspend fun setAutoUpdate(v: Boolean) = context.dataStore.edit { it[K.autoUpdate] = v }
     suspend fun setInkFolderMigrated(v: Boolean) = context.dataStore.edit { it[K.inkFolderMigrated] = v }
+    suspend fun setFavouriteFolder(v: FavouriteFolder?) = context.dataStore.edit {
+        if (v == null) it.remove(K.favouriteFolder) else it[K.favouriteFolder] = v.encode()
+    }
     suspend fun setLastUpdateCheck(v: Long) = context.dataStore.edit { it[K.lastUpdateCheck] = v }
     suspend fun pushRecentColor(color: Int) = context.dataStore.edit { p ->
         val existing = p[K.recentColors]?.split(',')?.mapNotNull { it.toLongOrNull()?.toInt() } ?: emptyList()

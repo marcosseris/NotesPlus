@@ -15,6 +15,11 @@ import com.notesplus.app.ink.PaperStyle
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -160,7 +165,8 @@ fun HomeScreen(onOpenNote: (String) -> Unit, onOpenSettings: () -> Unit) {
                         if (tab == Tab.BROWSE) {
                             val loc = browse.location
                             Column {
-                                Text(browse.breadcrumb.lastOrNull()?.name ?: loc?.provider?.label ?: "NotesPlus", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
+                                val favName = browse.favourite?.name?.takeIf { browse.isAtFavourite && it.isNotBlank() }
+                                Text(browse.breadcrumb.lastOrNull()?.name ?: favName ?: loc?.provider?.label ?: "NotesPlus", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleLarge)
                                 if (loc != null && browse.breadcrumb.isNotEmpty()) Text(
                                     (listOf(loc.provider.label) + browse.breadcrumb.dropLast(1).map { it.name }).joinToString(" / "),
                                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -169,6 +175,9 @@ fun HomeScreen(onOpenNote: (String) -> Unit, onOpenSettings: () -> Unit) {
                         } else Text("Recent", style = MaterialTheme.typography.titleLarge)
                     },
                     actions = {
+                        if (tab == Tab.BROWSE && browse.favourite != null && !browse.isAtFavourite) IconButton(onClick = { vm.goToFavourite() }) {
+                            Icon(Icons.Default.Star, contentDescription = "Go to favourite folder")
+                        }
                         if (tab == Tab.BROWSE && browse.location != null) IconButton(onClick = { vm.refresh() }, enabled = !browse.refreshing) {
                             if (browse.refreshing) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Icon(Icons.Default.Refresh, contentDescription = "Refresh")
                         }
@@ -291,11 +300,11 @@ private fun BrowsePane(state: BrowseState, vm: HomeViewModel, wide: Boolean, onO
                             columns = GridCells.Adaptive(200.dp), contentPadding = PaddingValues(16.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()
                         ) {
-                            items(state.items, key = { it.id }) { item -> ItemCard(item, state.notesByRemote[item.id], opening = state.opening == item.id) { vm.open(item) } }
+                            items(state.items, key = { it.id }) { item -> ItemCard(item, state.notesByRemote[item.id], opening = state.opening == item.id, favourite = state.isFavourite(item), vm = vm) { vm.open(item) } }
                         }
                     } else {
                         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
-                            listItems(state.items, key = { it.id }) { item -> ItemRow(item, state.notesByRemote[item.id], opening = state.opening == item.id) { vm.open(item) } }
+                            listItems(state.items, key = { it.id }) { item -> ItemRow(item, state.notesByRemote[item.id], opening = state.opening == item.id, favourite = state.isFavourite(item), vm = vm) { vm.open(item) } }
                         }
                     }
                 }
@@ -351,8 +360,39 @@ private fun itemIcon(item: CloudItemEntity) = when {
     else -> Icons.Default.Slideshow
 }
 
+private fun BrowseState.isFavourite(item: CloudItemEntity) = item.isFolder && favourite?.let { it.provider == item.provider && it.folderId == item.id } == true
+
+/** Tap opens; long-pressing a folder offers to make it (or stop it being) the favourite folder the app opens to. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun ItemRow(item: CloudItemEntity, note: NoteEntity?, opening: Boolean, onClick: () -> Unit) {
+private fun Modifier.folderPress(item: CloudItemEntity, onClick: () -> Unit, onLongPress: () -> Unit): Modifier {
+    val haptics = LocalHapticFeedback.current
+    return combinedClickable(
+        onClick = onClick,
+        onLongClick = if (item.isFolder) ({ haptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() }) else null
+    )
+}
+
+@Composable
+private fun FavouriteMenu(expanded: Boolean, item: CloudItemEntity, favourite: Boolean, vm: HomeViewModel, onDismiss: () -> Unit) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (favourite) DropdownMenuItem(
+            text = { Text("Remove as favourite folder") }, leadingIcon = { Icon(Icons.Outlined.StarOutline, null) },
+            onClick = { onDismiss(); vm.clearFavourite() }
+        ) else DropdownMenuItem(
+            text = { Text("Set as favourite folder") }, leadingIcon = { Icon(Icons.Default.Star, null) },
+            onClick = { onDismiss(); vm.setFavourite(item) }
+        )
+    }
+}
+
+@Composable
+private fun FavouriteStar() = Icon(Icons.Default.Star, contentDescription = "Favourite folder", tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(18.dp))
+
+@Composable
+private fun ItemRow(item: CloudItemEntity, note: NoteEntity?, opening: Boolean, favourite: Boolean, vm: HomeViewModel, onClick: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
     ListItem(
         headlineContent = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
@@ -363,15 +403,19 @@ private fun ItemRow(item: CloudItemEntity, note: NoteEntity?, opening: Boolean, 
                 Icon(itemIcon(item), null, tint = if (item.isFolder) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimaryContainer)
             }
         },
-        trailingContent = { if (opening) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else StatusBadge(note) },
+        trailingContent = { if (opening) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else if (favourite) FavouriteStar() else StatusBadge(note) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        modifier = Modifier.clickable(onClick = onClick)
+        modifier = Modifier.fillMaxWidth().folderPress(item, onClick) { menu = true }
     )
+    FavouriteMenu(menu, item, favourite, vm) { menu = false }
+    }
 }
 
 @Composable
-private fun ItemCard(item: CloudItemEntity, note: NoteEntity?, opening: Boolean, onClick: () -> Unit) {
-    Card(onClick = onClick, shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), elevation = CardDefaults.cardElevation(0.dp)) {
+private fun ItemCard(item: CloudItemEntity, note: NoteEntity?, opening: Boolean, favourite: Boolean, vm: HomeViewModel, onClick: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).folderPress(item, onClick) { menu = true }, shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow), elevation = CardDefaults.cardElevation(0.dp)) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(44.dp).clip(RoundedCornerShape(12.dp)).background(if (item.isFolder) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.primaryContainer), contentAlignment = Alignment.Center) {
                 if (opening) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
@@ -385,8 +429,10 @@ private fun ItemCard(item: CloudItemEntity, note: NoteEntity?, opening: Boolean,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1
                 )
             }
-            StatusBadge(note)
+            if (favourite) FavouriteStar() else StatusBadge(note)
         }
+    }
+    FavouriteMenu(menu, item, favourite, vm) { menu = false }
     }
 }
 
